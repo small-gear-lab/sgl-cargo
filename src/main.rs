@@ -1,0 +1,281 @@
+//! sgl-cargo: Rust crates as packages of your own apt repository (see README.md).
+mod deb;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use deb::{Deb, Entry};
+use serde::Deserialize;
+
+/// The revision of every crate package: the crate's version is in the name, the package itself is only ever rebuilt.
+const REV: &str = "1~smallgearlab1";
+const MAINTAINER: &str = "small-gear-lab <289302950+marie-222@users.noreply.github.com>";
+
+#[derive(Parser)]
+#[command(version, about = "Rust crates as packages of your own apt repository")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// One deb for each crate of a `cargo vendor` directory, and what an application needs to build from them
+    Debs {
+        /// the directory `cargo vendor` wrote
+        #[arg(long)]
+        vendor: PathBuf,
+        /// the Cargo.lock of the application
+        #[arg(long)]
+        lock: PathBuf,
+        /// the .cargo/config.toml that `cargo vendor` printed (its git sources are mapped again)
+        #[arg(long)]
+        config: PathBuf,
+        /// where the debs go (with --app: OUT/crates, and the files of the application in OUT/apps/NAME)
+        #[arg(long)]
+        out: PathBuf,
+        /// the application's name
+        #[arg(long)]
+        app: Option<String>,
+        /// time stamp of the packages (default: SOURCE_DATE_EPOCH, else 1700000000)
+        #[arg(long)]
+        epoch: Option<u64>,
+    },
+}
+
+#[derive(Deserialize)]
+struct Lock {
+    #[serde(default)]
+    package: Vec<LockPackage>,
+}
+#[derive(Deserialize)]
+struct LockPackage {
+    name: String,
+    version: String,
+    source: Option<String>,
+}
+#[derive(Deserialize)]
+struct Manifest {
+    package: ManifestPackage,
+}
+#[derive(Deserialize)]
+struct ManifestPackage {
+    name: String,
+    version: String,
+    description: Option<String>,
+    license: Option<String>,
+    #[serde(rename = "license-file")]
+    license_file: Option<String>,
+    repository: Option<String>,
+    homepage: Option<String>,
+}
+
+/// Where a crate of the lock file comes from.
+#[derive(Clone, Debug, PartialEq)]
+enum Source {
+    Registry,
+    Git { url: String, commit: String },
+}
+
+fn lock_sources(path: &Path) -> Result<BTreeMap<(String, String), Source>> {
+    let lock: Lock = toml::from_str(&fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?)?;
+    let mut out = BTreeMap::new();
+    for p in lock.package {
+        let Some(src) = p.source else { continue }; // a member of the workspace
+        let source = if src.starts_with("registry+") || src.starts_with("sparse+") {
+            Source::Registry
+        } else if let Some(rest) = src.strip_prefix("git+") {
+            let (url, commit) = rest.split_once('#').unwrap_or((rest, "0000000"));
+            Source::Git { url: url.split('?').next().unwrap_or(url).to_string(), commit: commit.to_string() }
+        } else {
+            continue;
+        };
+        out.insert((p.name, p.version), source);
+    }
+    Ok(out)
+}
+
+fn package_name(name: &str, version: &str, commit: Option<&str>) -> String {
+    let base = format!("sgl-crate-{name}-{version}").to_lowercase().replace('_', "-");
+    match commit {
+        Some(c) => format!("{base}+git{}", &c[..c.len().min(7)]),
+        None => base,
+    }
+}
+
+/// every file of a directory, by its path relative to it
+fn collect(dir: &Path, prefix: &str, into: &mut BTreeMap<String, Entry>) -> Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().to_string();
+        let path = format!("{prefix}/{name}");
+        let kind = e.file_type()?;
+        if kind.is_symlink() {
+            into.insert(path, Entry::Symlink(fs::read_link(e.path())?.to_string_lossy().to_string()));
+        } else if kind.is_dir() {
+            collect(&e.path(), &path, into)?;
+        } else if kind.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = e.metadata()?.permissions().mode() & 0o100 != 0;
+            into.insert(path, Entry::File { data: fs::read(e.path())?, executable });
+        }
+    }
+    Ok(())
+}
+
+fn make_deb(vendor_dir: &Path, manifest: &ManifestPackage, source: &Source, epoch: u64) -> Result<(String, Vec<u8>)> {
+    let (name, version) = (&manifest.name, &manifest.version);
+    let (area, commit) = match source {
+        Source::Git { commit, .. } => ("sgl-git", Some(commit.as_str())),
+        Source::Registry => ("sgl-registry", None),
+    };
+    let pkg = package_name(name, version, commit);
+    let dest = match commit {
+        Some(c) => format!("{name}-{version}+git{}", &c[..c.len().min(7)]),
+        None => format!("{name}-{version}"),
+    };
+    let mut files = BTreeMap::new();
+    collect(vendor_dir, &format!("usr/share/cargo/{area}/{dest}"), &mut files)?;
+
+    let licence = manifest.license.clone().or(manifest.license_file.clone()).unwrap_or_else(|| "see the sources".into());
+    let upstream = match source {
+        Source::Git { url, .. } => url.clone(),
+        Source::Registry => format!("https://crates.io/crates/{name}/{version}"),
+    };
+    let copyright = format!(
+        "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: {name}\nSource: {upstream}\n\nFiles: *\nLicense: {licence}\n The licence is the one named in Cargo.toml (the SPDX expression above); the texts that the crate ships are in\n /usr/share/cargo/{area}/{dest}/.\n"
+    );
+    files.insert(format!("usr/share/doc/{pkg}/copyright"), Entry::File { data: copyright.into_bytes(), executable: false });
+
+    let homepage = manifest.repository.clone().or(manifest.homepage.clone()).unwrap_or_default();
+    let desc: String = manifest.description.clone().unwrap_or_else(|| format!("Rust crate {name}")).replace('\n', " ").trim().chars().take(70).collect();
+    let from = match source {
+        Source::Git { url, commit } => format!(" from {url} at {commit}"),
+        Source::Registry => " from crates.io".to_string(),
+    };
+    let mut control = format!("Package: {pkg}\nVersion: {REV}\nArchitecture: all\nMulti-Arch: foreign\nMaintainer: {MAINTAINER}\nSection: rust\nPriority: optional\n");
+    if !homepage.is_empty() {
+        control.push_str(&format!("Homepage: {homepage}\n"));
+    }
+    control.push_str(&format!(
+        "Description: Rust crate {name} {version}, the source for cargo ({desc})\n The source of the crate {name} {version}{from}, as `cargo vendor` wrote it, for builds\n that take their crates from /usr/share/cargo/{area} (sgl-cargo).\n"
+    ));
+    let deb = Deb { control, files, mtime: epoch };
+    Ok((pkg, deb.build()?))
+}
+
+/// The cargo vendor config with crates.io and the git sources sent to the two directories of the packages.
+fn config_text(original: &str) -> String {
+    let mut out = vec![
+        "[source.crates-io]\nreplace-with = \"sgl-registry\"".to_string(),
+        "[source.sgl-registry]\ndirectory = \"/usr/share/cargo/sgl-registry\"".to_string(),
+        "[source.sgl-git]\ndirectory = \"/usr/share/cargo/sgl-git\"".to_string(),
+    ];
+    let mut stanzas: Vec<String> = Vec::new();
+    for line in original.trim().lines() {
+        if line.starts_with('[') {
+            stanzas.push(String::new());
+        }
+        if let Some(s) = stanzas.last_mut() {
+            s.push_str(line);
+            s.push('\n');
+        }
+    }
+    for s in stanzas {
+        let s = s.trim_end().to_string();
+        if s.starts_with("[source.\"git+") || s.starts_with("[source.\"https") {
+            out.push(s.lines().map(|l| if l.starts_with("replace-with") { "replace-with = \"sgl-git\"".to_string() } else { l.to_string() }).collect::<Vec<_>>().join("\n"));
+        } else if s.starts_with("[env]") {
+            out.push(s);
+        }
+    }
+    out.join("\n\n") + "\n"
+}
+
+fn main() -> Result<()> {
+    let Cli { cmd: Cmd::Debs { vendor, lock, config, out, app, epoch } } = Cli::parse();
+    let epoch = epoch
+        .or_else(|| std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or(1_700_000_000);
+    let (crates_dir, app_dir) = match &app {
+        Some(a) => (out.join("crates"), out.join("apps").join(a)),
+        None => (out.clone(), out.clone()),
+    };
+    fs::create_dir_all(&crates_dir)?;
+    fs::create_dir_all(&app_dir)?;
+    let sources = lock_sources(&lock)?;
+    let (mut deps, mut made, mut same, mut different, mut not_in_lock) = (BTreeSet::new(), 0, 0, 0, 0);
+    let mut dirs: Vec<_> = fs::read_dir(&vendor)?.collect::<std::io::Result<_>>()?;
+    dirs.sort_by_key(|d| d.file_name());
+    for d in dirs {
+        let dir = d.path();
+        let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else { continue };
+        let manifest: Manifest = toml::from_str(&text).with_context(|| format!("{}", dir.display()))?;
+        let key = (manifest.package.name.clone(), manifest.package.version.clone());
+        let Some(source) = sources.get(&key) else {
+            not_in_lock += 1;
+            continue;
+        };
+        let (pkg, bytes) = make_deb(&dir, &manifest.package, source, epoch)?;
+        let file = crates_dir.join(format!("{pkg}_{REV}_all.deb"));
+        match fs::read(&file) {
+            Ok(old) if old == bytes => same += 1,
+            Ok(_) => {
+                different += 1;
+                eprintln!("DIFFERENT content for {pkg} (kept the first)");
+            }
+            Err(_) => {
+                fs::write(&file, &bytes)?;
+                made += 1;
+            }
+        }
+        deps.insert(format!("{pkg} (= {REV}),"));
+    }
+    if sources.is_empty() {
+        bail!("no crate in {}", lock.display());
+    }
+    fs::write(app_dir.join("build-depends.txt"), deps.iter().map(|d| format!("{d}\n")).collect::<String>())?;
+    fs::write(app_dir.join("cargo-config.toml"), config_text(&fs::read_to_string(&config)?))?;
+    println!(
+        "{}: {} crates in the lock ({not_in_lock} in vendor/ but not in the lock); {made} new packages, {same} already there and the same, {different} different",
+        app.as_deref().unwrap_or(""),
+        deps.len()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_carry_the_version_and_the_commit() {
+        assert_eq!(package_name("Foo_Bar", "1.2.3", None), "sgl-crate-foo-bar-1.2.3");
+        assert_eq!(package_name("libcosmic", "1.0.0", Some("0123456789abcdef")), "sgl-crate-libcosmic-1.0.0+git0123456");
+    }
+
+    #[test]
+    fn config_sends_crates_io_and_git_to_the_two_directories() {
+        let original = "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"git+https://example.org/x.git\"]\ngit = \"https://example.org/x.git\"\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"vendor\"\n\n[env]\nGIT_HASH = \"abc\"\n";
+        let out = config_text(original);
+        assert!(out.contains("[source.crates-io]\nreplace-with = \"sgl-registry\""));
+        assert!(out.contains("[source.\"git+https://example.org/x.git\"]\ngit = \"https://example.org/x.git\"\nreplace-with = \"sgl-git\""));
+        assert!(out.contains("directory = \"/usr/share/cargo/sgl-git\""));
+        assert!(!out.contains("vendored-sources"));
+        assert!(out.contains("[env]\nGIT_HASH = \"abc\""));
+    }
+
+    #[test]
+    fn a_deb_is_the_same_every_time() {
+        let mut files = BTreeMap::new();
+        files.insert("usr/share/x/a".to_string(), Entry::File { data: b"hello".to_vec(), executable: false });
+        files.insert("usr/share/x/b".to_string(), Entry::File { data: b"#!/bin/sh\n".to_vec(), executable: true });
+        let mk = || Deb { control: "Package: x\nVersion: 1\nArchitecture: all\nMaintainer: a\nDescription: x\n x\n".into(), files: BTreeMap::new(), mtime: 1 };
+        let mut a = mk();
+        a.files = files;
+        assert_eq!(a.build().unwrap(), a.build().unwrap());
+    }
+}

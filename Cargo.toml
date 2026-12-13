@@ -1,0 +1,23 @@
+[package]
+name = "sgl-cargo"
+version = "0.1.0"
+edition = "2024"
+description = "Rust crates as packages of your own apt repository: one deb for each crate of a cargo vendor directory"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/small-gear-lab/sgl-cargo"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+ar = "0.9"
+clap = { version = "4", features = ["derive"] }
+md-5 = "0.10"
+serde = { version = "1", features = ["derive"] }
+tar = "0.4"
+toml = "0.8"
+xz2 = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

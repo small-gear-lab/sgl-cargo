@@ -3,8 +3,9 @@
 Rust crates as packages of your own apt repository: one `sgl-crate-<name>-<version>` deb for each crate of a `cargo vendor` directory,
 so that an application is built from packages, without a `vendor/` directory of its own.
 
-**Status: a prototype.** It is being written next to the recipes it serves ([small-gear-lab/apt-packaging](https://github.com/small-gear-lab/apt-packaging)), as
-`scripts/sgl-cargo.py`; the code moves here when the whole path (generate, register, build in a container) works.
+**Status: a prototype, in Rust.** It started as a Python script next to the recipes it serves ([small-gear-lab/apt-packaging](https://github.com/small-gear-lab/apt-packaging),
+`scripts/sgl-cargo.py`); this is the same thing rewritten, with one difference that matters: **a package is the same bytes every time** (sorted names, one fixed time stamp, no
+owner, a fixed compression), so that a repository that refuses "the same version with different content" (reprepro) accepts it again.
 
 ## What it does differently from debcargo
 
@@ -20,14 +21,19 @@ helps to see which crates Ubuntu has already. This tool takes the other road:
   (`replace-with` for both kinds of source), so `cargo build --offline --locked` works as it does after `cargo vendor`.
 - The same crate in the same version is one package for every application. Several versions of a crate can be installed side by side.
 
-## Use
+## Build and use
 
 ```
-sgl-cargo debs --vendor VENDOR_DIR --lock Cargo.lock --config .cargo/config.toml --out OUT [--app NAME]
+cargo build --release        # target/release/sgl-cargo
+```
+
+```
+sgl-cargo debs --vendor VENDOR_DIR --lock Cargo.lock --config .cargo/config.toml --out OUT [--app NAME] [--epoch SECONDS]
 ```
 
 writes `OUT/crates/*.deb` (shared; with `--app`), `OUT/apps/NAME/build-depends.txt` and `OUT/apps/NAME/cargo-config.toml`. A crate that two applications have in common is
-made once, and a different content under the same name is reported.
+made once (the second time it is compared byte for byte), and a different content under the same name is reported. The time stamp of the packages is `--epoch`,
+else `SOURCE_DATE_EPOCH`, else 1700000000.
 
 ## Not here
 
