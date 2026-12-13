@@ -97,13 +97,33 @@ fn lock_sources(path: &Path) -> Result<BTreeMap<(String, String), Source>> {
             Source::Registry
         } else if let Some(rest) = src.strip_prefix("git+") {
             let (url, commit) = rest.split_once('#').unwrap_or((rest, "0000000"));
-            Source::Git { url: normalize_git_url(url.split('?').next().unwrap_or(url)), commit: commit.to_string(), id: url.to_string() }
+            Source::Git { url: normalize_git_url(url.split('?').next().unwrap_or(url)), commit: commit.to_string(), id: unescape(url) }
         } else {
             continue;
         };
         out.insert((p.name, p.version), source);
     }
     Ok(out)
+}
+
+/// The lock file writes the address of a source percent-encoded (`?branch=feature%2Fcopy_clone`), `cargo vendor` writes it in its config as it is (`?branch=feature/copy_clone`):
+/// the two are the same source. Without this the source of a crate that is taken from a branch with a slash in its name is left out of the config as "a source that no crate comes from".
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// One way of writing the address of a repository: the same commit is written `…/libcosmic`, `…/libcosmic.git` and `…/libcosmic/` in the lock files of different applications.
@@ -386,6 +406,14 @@ mod tests {
         assert!(!out.contains("vendored-sources"));
         assert!(!out.contains("unused"), "a source that no crate comes from is left out");
         assert!(out.contains("[env]\nGIT_HASH = \"abc\""));
+    }
+
+    #[test]
+    fn the_source_of_a_branch_with_a_slash_is_the_same_in_the_lock_and_in_the_config() {
+        assert_eq!(unescape("https://github.com/Drakulix/id-tree.git?branch=feature%2Fcopy_clone"), "https://github.com/Drakulix/id-tree.git?branch=feature/copy_clone");
+        assert_eq!(unescape("https://example.org/x?rev=abc"), "https://example.org/x?rev=abc");
+        assert_eq!(unescape("100%"), "100%");
+        assert_eq!(unescape("%zz%2"), "%zz%2");
     }
 
     #[test]
