@@ -77,7 +77,7 @@ struct ManifestPackage {
 #[derive(Clone, Debug, PartialEq)]
 enum Source {
     Registry,
-    Git { url: String, commit: String },
+    Git { url: String, commit: String, id: String },
 }
 
 fn lock_sources(path: &Path) -> Result<BTreeMap<(String, String), Source>> {
@@ -89,7 +89,7 @@ fn lock_sources(path: &Path) -> Result<BTreeMap<(String, String), Source>> {
             Source::Registry
         } else if let Some(rest) = src.strip_prefix("git+") {
             let (url, commit) = rest.split_once('#').unwrap_or((rest, "0000000"));
-            Source::Git { url: normalize_git_url(url.split('?').next().unwrap_or(url)), commit: commit.to_string() }
+            Source::Git { url: normalize_git_url(url.split('?').next().unwrap_or(url)), commit: commit.to_string(), id: url.to_string() }
         } else {
             continue;
         };
@@ -101,7 +101,24 @@ fn lock_sources(path: &Path) -> Result<BTreeMap<(String, String), Source>> {
 /// One way of writing the address of a repository: the same commit is written `…/libcosmic`, `…/libcosmic.git` and `…/libcosmic/` in the lock files of different applications.
 fn normalize_git_url(url: &str) -> String {
     let u = url.trim_end_matches('/');
-    u.strip_suffix(".git").unwrap_or(u).trim_end_matches('/').to_string()
+    let u = u.strip_suffix(".git").unwrap_or(u).trim_end_matches('/');
+    // `https://github.com/pop-os//cosmic-protocols` (as one lock file writes it) is the same repository as `…/pop-os/cosmic-protocols`
+    match u.split_once("://") {
+        Some((scheme, rest)) => {
+            let mut path = rest.to_string();
+            while path.contains("//") {
+                path = path.replace("//", "/");
+            }
+            format!("{scheme}://{path}")
+        }
+        None => u.to_string(),
+    }
+}
+
+/// Files that one `cargo vendor` writes and another does not (a `.gitignore` or `.gitattributes` of the crate's repository): left out, with their line
+/// in `.cargo-checksum.json`, or the same crate vendored by two applications would be two different packages. Nothing builds from them.
+fn is_noise(name: &str) -> bool {
+    matches!(name, ".gitignore" | ".gitattributes")
 }
 
 fn package_name(name: &str, version: &str, commit: Option<&str>) -> String {
@@ -117,6 +134,9 @@ fn collect(dir: &Path, prefix: &str, into: &mut BTreeMap<String, Entry>) -> Resu
     for e in fs::read_dir(dir)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().to_string();
+        if is_noise(&name) {
+            continue;
+        }
         let path = format!("{prefix}/{name}");
         let kind = e.file_type()?;
         if kind.is_symlink() {
@@ -137,6 +157,9 @@ fn normalize_checksum(raw: &[u8]) -> Result<Vec<u8>> {
     let mut v: serde_json::Value = serde_json::from_slice(raw).context(".cargo-checksum.json is not JSON")?;
     if let Some(o) = v.as_object_mut() {
         o.remove("$comment");
+        if let Some(files) = o.get_mut("files").and_then(|f| f.as_object_mut()) {
+            files.retain(|path, _| !is_noise(path.rsplit('/').next().unwrap_or(path)));
+        }
     }
     Ok(serde_json::to_vec(&v)?) // serde_json keeps keys sorted (a BTreeMap) unless "preserve_order" is on
 }
@@ -148,8 +171,10 @@ fn make_deb(vendor_dir: &Path, manifest: &ManifestPackage, source: &Source, epoc
         Source::Registry => ("sgl-registry", None),
     };
     let pkg = package_name(name, version, commit);
+    // the git crates of one commit are one `directory` source (sgl-git/<commit>): two commits of the same crate version (0.2.0 of cosmic-protocols at two
+    // commits) cannot be told apart inside one directory source
     let dest = match commit {
-        Some(c) => format!("{name}-{version}+git{}", &c[..c.len().min(7)]),
+        Some(c) => format!("{}/{name}-{version}", &c[..c.len().min(7)]),
         None => format!("{name}-{version}"),
     };
     let mut files = BTreeMap::new();
@@ -174,7 +199,7 @@ fn make_deb(vendor_dir: &Path, manifest: &ManifestPackage, source: &Source, epoc
     let homepage = manifest.repository.clone().or(manifest.homepage.clone()).unwrap_or_default();
     let desc: String = manifest.description.clone().unwrap_or_else(|| format!("Rust crate {name}")).replace('\n', " ").trim().chars().take(70).collect();
     let from = match source {
-        Source::Git { url, commit } => format!(" from {url} at {commit}"),
+        Source::Git { url, commit, .. } => format!(" from {url} at {commit}"),
         Source::Registry => " from crates.io".to_string(),
     };
     let mut control = format!("Package: {pkg}\nVersion: {REV}\nArchitecture: all\nMulti-Arch: foreign\nMaintainer: {MAINTAINER}\nSection: rust\nPriority: optional\n");
@@ -188,12 +213,12 @@ fn make_deb(vendor_dir: &Path, manifest: &ManifestPackage, source: &Source, epoc
     Ok((pkg, deb.build()?))
 }
 
-/// The cargo vendor config with crates.io and the git sources sent to the two directories of the packages.
-fn config_text(original: &str) -> String {
+/// The cargo vendor config with crates.io sent to the directory of the registry packages and every git source to the directory of its commit
+/// (`commits`: the source as the lock file writes it, without the commit, to the first seven digits of the commit).
+fn config_text(original: &str, commits: &BTreeMap<String, String>) -> String {
     let mut out = vec![
         "[source.crates-io]\nreplace-with = \"sgl-registry\"".to_string(),
         "[source.sgl-registry]\ndirectory = \"/usr/share/cargo/sgl-registry\"".to_string(),
-        "[source.sgl-git]\ndirectory = \"/usr/share/cargo/sgl-git\"".to_string(),
     ];
     let mut stanzas: Vec<String> = Vec::new();
     for line in original.trim().lines() {
@@ -205,14 +230,24 @@ fn config_text(original: &str) -> String {
             s.push('\n');
         }
     }
+    let (mut used, mut body) = (BTreeSet::new(), Vec::new());
     for s in stanzas {
         let s = s.trim_end().to_string();
         if s.starts_with("[source.\"git+") || s.starts_with("[source.\"https") {
-            out.push(s.lines().map(|l| if l.starts_with("replace-with") { "replace-with = \"sgl-git\"".to_string() } else { l.to_string() }).collect::<Vec<_>>().join("\n"));
+            let head = s.lines().next().unwrap_or("");
+            let key = head.trim_start_matches("[source.\"").trim_end_matches("\"]");
+            let id = key.strip_prefix("git+").unwrap_or(key);
+            let Some(c) = commits.get(id) else { continue }; // a source that no crate of the lock file comes from
+            used.insert(c.clone());
+            body.push(s.lines().map(|l| if l.starts_with("replace-with") { format!("replace-with = \"sgl-git-{c}\"") } else { l.to_string() }).collect::<Vec<_>>().join("\n"));
         } else if s.starts_with("[env]") {
-            out.push(s);
+            body.push(s);
         }
     }
+    for c in &used {
+        out.push(format!("[source.sgl-git-{c}]\ndirectory = \"/usr/share/cargo/sgl-git/{c}\""));
+    }
+    out.extend(body);
     out.join("\n\n") + "\n"
 }
 
@@ -259,7 +294,14 @@ fn main() -> Result<()> {
         bail!("no crate in {}", lock.display());
     }
     fs::write(app_dir.join("build-depends.txt"), deps.iter().map(|d| format!("{d}\n")).collect::<String>())?;
-    fs::write(app_dir.join("cargo-config.toml"), config_text(&fs::read_to_string(&config)?))?;
+    let commits: BTreeMap<String, String> = sources
+        .values()
+        .filter_map(|s| match s {
+            Source::Git { id, commit, .. } => Some((id.clone(), commit[..commit.len().min(7)].to_string())),
+            Source::Registry => None,
+        })
+        .collect();
+    fs::write(app_dir.join("cargo-config.toml"), config_text(&fs::read_to_string(&config)?, &commits))?;
     println!(
         "{}: {} crates in the lock ({not_in_lock} in vendor/ but not in the lock); {made} new packages, {same} already there and the same, {different} different",
         app.as_deref().unwrap_or(""),
@@ -294,14 +336,43 @@ mod tests {
     }
 
     #[test]
-    fn config_sends_crates_io_and_git_to_the_two_directories() {
-        let original = "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"git+https://example.org/x.git\"]\ngit = \"https://example.org/x.git\"\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"vendor\"\n\n[env]\nGIT_HASH = \"abc\"\n";
-        let out = config_text(original);
+    fn config_sends_crates_io_to_the_registry_and_every_git_source_to_the_directory_of_its_commit() {
+        let original = "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"git+https://example.org/x.git\"]\ngit = \"https://example.org/x.git\"\nreplace-with = \"vendored-sources\"\n\n[source.\"git+https://example.org/unused\"]\ngit = \"https://example.org/unused\"\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"vendor\"\n\n[env]\nGIT_HASH = \"abc\"\n";
+        let mut commits = BTreeMap::new();
+        commits.insert("https://example.org/x.git".to_string(), "abcdef0".to_string());
+        let out = config_text(original, &commits);
         assert!(out.contains("[source.crates-io]\nreplace-with = \"sgl-registry\""));
-        assert!(out.contains("[source.\"git+https://example.org/x.git\"]\ngit = \"https://example.org/x.git\"\nreplace-with = \"sgl-git\""));
-        assert!(out.contains("directory = \"/usr/share/cargo/sgl-git\""));
+        assert!(out.contains("[source.\"git+https://example.org/x.git\"]\ngit = \"https://example.org/x.git\"\nreplace-with = \"sgl-git-abcdef0\""));
+        assert!(out.contains("[source.sgl-git-abcdef0]\ndirectory = \"/usr/share/cargo/sgl-git/abcdef0\""));
         assert!(!out.contains("vendored-sources"));
+        assert!(!out.contains("unused"), "a source that no crate comes from is left out");
         assert!(out.contains("[env]\nGIT_HASH = \"abc\""));
+    }
+
+    #[test]
+    fn two_commits_of_one_crate_version_are_two_directories() {
+        let original = "[source.\"git+https://example.org/p?rev=aaaaaaa\"]\ngit = \"https://example.org/p\"\nrev = \"aaaaaaa\"\nreplace-with = \"v\"\n\n[source.\"git+https://example.org/p?rev=bbbbbbb\"]\ngit = \"https://example.org/p\"\nrev = \"bbbbbbb\"\nreplace-with = \"v\"\n";
+        let mut commits = BTreeMap::new();
+        commits.insert("https://example.org/p?rev=aaaaaaa".to_string(), "aaaaaaa".to_string());
+        commits.insert("https://example.org/p?rev=bbbbbbb".to_string(), "bbbbbbb".to_string());
+        let out = config_text(original, &commits);
+        assert!(out.contains("rev = \"aaaaaaa\"\nreplace-with = \"sgl-git-aaaaaaa\""));
+        assert!(out.contains("rev = \"bbbbbbb\"\nreplace-with = \"sgl-git-bbbbbbb\""));
+        assert!(out.contains("directory = \"/usr/share/cargo/sgl-git/aaaaaaa\""));
+        assert!(out.contains("directory = \"/usr/share/cargo/sgl-git/bbbbbbb\""));
+    }
+
+    #[test]
+    fn a_double_slash_in_the_address_is_one_slash() {
+        assert_eq!(normalize_git_url("https://github.com/pop-os//cosmic-protocols"), "https://github.com/pop-os/cosmic-protocols");
+        assert_eq!(normalize_git_url("https://github.com/pop-os/cosmic-protocols.git/"), "https://github.com/pop-os/cosmic-protocols");
+    }
+
+    #[test]
+    fn a_gitignore_is_left_out_of_the_checksum_lines() {
+        let with = br#"{"files":{"src/lib.rs":"1","tests/fst/.gitignore":"2","tests/files/.gitattributes":"3"},"package":"p"}"#;
+        let without = br#"{"files":{"src/lib.rs":"1"},"package":"p"}"#;
+        assert_eq!(normalize_checksum(with).unwrap(), normalize_checksum(without).unwrap());
     }
 
     #[test]

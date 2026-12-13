@@ -17,9 +17,18 @@ helps to see which crates Ubuntu has already. This tool takes the other road:
   (`sgl-crate-serde-1.0.228`), and an application's `Build-Depends` is generated from its lock file.
 - **Crates from git are packages like the others** (`sgl-crate-<name>-<version>+git<7 characters of the commit>`). That is the case debcargo cannot
   handle, and the reason COSMIC and many GUI applications cannot be packaged crate by crate with it.
-- The sources go to `/usr/share/cargo/sgl-registry/` (crates.io) and `/usr/share/cargo/sgl-git/` (git); the `.cargo/config.toml` that cargo needs is generated
-  (`replace-with` for both kinds of source), so `cargo build --offline --locked` works as it does after `cargo vendor`.
-- The same crate in the same version is one package for every application. Several versions of a crate can be installed side by side.
+- The sources go to `/usr/share/cargo/sgl-registry/` (crates.io) and, for git, to **one directory for each commit**: `/usr/share/cargo/sgl-git/<7 characters of the
+  commit>/`. Two commits of the same crate version (`cosmic-protocols 0.2.0` at two commits, which two applications lock) cannot share one `directory` source of
+  cargo, because cargo tells the packages of such a source apart by name and version only; in their own directories they can be installed together. The
+  `.cargo/config.toml` that cargo needs is generated (`replace-with` for crates.io and, for every git source, the directory of its commit), so
+  `cargo build --offline --locked` works as it does after `cargo vendor`.
+- The same crate in the same version (and, from git, at the same commit) is one package for every application. Several versions of a crate can be installed side by side.
+- The package is the same whichever application it was vendored for: the address of a repository is written one way (`…/pop-os//x`, `…/x.git` and `…/x/` are one),
+  and the files that one `cargo vendor` writes and another does not (`.gitignore`, `.gitattributes`, and their lines in `.cargo-checksum.json`) are left out.
+  If a crate still differs between two applications, the tool says `DIFFERENT` and keeps the first.
+- **Compiled crates can be shared too, if the sources are at the same path**: the fingerprint of cargo contains the path of the source, so a shared
+  `CARGO_TARGET_DIR` reuses the crates of another application only when they are installed at one path (`/usr/share/cargo/…`) and not vendored into every
+  application. It also needs the same profile (`lto` and the others): `thin` and `fat` are different builds.
 
 ## Build and use
 
