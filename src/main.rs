@@ -43,6 +43,14 @@ enum Cmd {
         /// time stamp of the packages (default: SOURCE_DATE_EPOCH, else 1700000000)
         #[arg(long)]
         epoch: Option<u64>,
+        /// <git address>=<name>: the crates of that git source are this application's own variant (patched): the packages are named +git<commit>-<name> and go to
+        /// the directory sgl-git/<commit>-<name>, so that they do not meet the same crates of other applications. Can be given several times.
+        #[arg(long = "variant-source", value_name = "URL=NAME")]
+        variant_source: Vec<String>,
+        /// a file with the names of the packages that the repository has already, one on each line: of those, no deb is made (the directory of the crate is not
+        /// even read), but they are in build-depends.txt all the same. The same name is the same crate: a version of crates.io does not change, a git crate has its commit in its name.
+        #[arg(long, value_name = "FILE")]
+        have: Option<PathBuf>,
     },
 }
 
@@ -121,12 +129,27 @@ fn is_noise(name: &str) -> bool {
     matches!(name, ".gitignore" | ".gitattributes")
 }
 
-fn package_name(name: &str, version: &str, commit: Option<&str>) -> String {
+fn package_name(name: &str, version: &str, key: Option<&str>) -> String {
     let base = format!("sgl-crate-{name}-{version}").to_lowercase().replace('_', "-");
-    match commit {
-        Some(c) => format!("{base}+git{}", &c[..c.len().min(7)]),
+    match key {
+        Some(k) => format!("{base}+git{}", k.to_lowercase()),
         None => base,
     }
+}
+
+/// The key of the directory of a git crate: seven digits of the commit, and `-<variant>` for the sources that the application has its own variant of.
+/// `variants`: (address of a git source, name); the address as the lock file writes it (with its ?rev=...) or the address of the repository.
+fn key_of(source: &Source, variants: &[(String, String)]) -> Option<String> {
+    let Source::Git { url, commit, id } = source else { return None };
+    let c7 = &commit[..commit.len().min(7)];
+    let strip = |a: &str| normalize_git_url(a.strip_prefix("git+").unwrap_or(a).split('?').next().unwrap_or(a));
+    for (addr, name) in variants {
+        let a = addr.strip_prefix("git+").unwrap_or(addr);
+        if a == id || (!a.contains('?') && strip(a) == *url) {
+            return Some(format!("{c7}-{name}"));
+        }
+    }
+    Some(c7.to_string())
 }
 
 /// every file of a directory, by its path relative to it
@@ -164,17 +187,18 @@ fn normalize_checksum(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&v)?) // serde_json keeps keys sorted (a BTreeMap) unless "preserve_order" is on
 }
 
-fn make_deb(vendor_dir: &Path, manifest: &ManifestPackage, source: &Source, epoch: u64) -> Result<(String, Vec<u8>)> {
+fn make_deb(vendor_dir: &Path, manifest: &ManifestPackage, source: &Source, epoch: u64, variants: &[(String, String)]) -> Result<(String, Vec<u8>)> {
     let (name, version) = (&manifest.name, &manifest.version);
-    let (area, commit) = match source {
-        Source::Git { commit, .. } => ("sgl-git", Some(commit.as_str())),
-        Source::Registry => ("sgl-registry", None),
+    let area = match source {
+        Source::Git { .. } => "sgl-git",
+        Source::Registry => "sgl-registry",
     };
-    let pkg = package_name(name, version, commit);
+    let key = key_of(source, variants);
+    let pkg = package_name(name, version, key.as_deref());
     // the git crates of one commit are one `directory` source (sgl-git/<commit>): two commits of the same crate version (0.2.0 of cosmic-protocols at two
     // commits) cannot be told apart inside one directory source
-    let dest = match commit {
-        Some(c) => format!("{}/{name}-{version}", &c[..c.len().min(7)]),
+    let dest = match &key {
+        Some(k) => format!("{k}/{name}-{version}"),
         None => format!("{name}-{version}"),
     };
     let mut files = BTreeMap::new();
@@ -252,7 +276,16 @@ fn config_text(original: &str, commits: &BTreeMap<String, String>) -> String {
 }
 
 fn main() -> Result<()> {
-    let Cli { cmd: Cmd::Debs { vendor, lock, config, out, app, epoch } } = Cli::parse();
+    let Cli { cmd: Cmd::Debs { vendor, lock, config, out, app, epoch, variant_source, have } } = Cli::parse();
+    let have: BTreeSet<String> = match &have {
+        Some(f) => fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?.lines().map(|l| l.split_whitespace().next().unwrap_or("").to_string()).filter(|l| !l.is_empty()).collect(),
+        None => BTreeSet::new(),
+    };
+    let mut skipped = 0usize;
+    let variants: Vec<(String, String)> = variant_source
+        .iter()
+        .map(|v| v.rsplit_once('=').map(|(a, n)| (a.to_string(), n.to_string())).with_context(|| format!("--variant-source wants URL=NAME, not {v}")))
+        .collect::<Result<_>>()?;
     let epoch = epoch
         .or_else(|| std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|v| v.parse().ok()))
         .unwrap_or(1_700_000_000);
@@ -275,7 +308,13 @@ fn main() -> Result<()> {
             not_in_lock += 1;
             continue;
         };
-        let (pkg, bytes) = make_deb(&dir, &manifest.package, source, epoch)?;
+        let pkg = package_name(&manifest.package.name, &manifest.package.version, key_of(source, &variants).as_deref());
+        if have.contains(&pkg) {
+            deps.insert(format!("{pkg} (= {REV}),"));
+            skipped += 1;
+            continue;
+        }
+        let (pkg, bytes) = make_deb(&dir, &manifest.package, source, epoch, &variants)?;
         let file = crates_dir.join(format!("{pkg}_{REV}_all.deb"));
         match fs::read(&file) {
             Ok(old) if old == bytes => same += 1,
@@ -297,13 +336,13 @@ fn main() -> Result<()> {
     let commits: BTreeMap<String, String> = sources
         .values()
         .filter_map(|s| match s {
-            Source::Git { id, commit, .. } => Some((id.clone(), commit[..commit.len().min(7)].to_string())),
+            Source::Git { id, .. } => key_of(s, &variants).map(|k| (id.clone(), k)),
             Source::Registry => None,
         })
         .collect();
     fs::write(app_dir.join("cargo-config.toml"), config_text(&fs::read_to_string(&config)?, &commits))?;
     println!(
-        "{}: {} crates in the lock ({not_in_lock} in vendor/ but not in the lock); {made} new packages, {same} already there and the same, {different} different",
+        "{}: {} crates in the lock ({not_in_lock} in vendor/ but not in the lock); {made} new packages, {same} already there and the same, {skipped} in the repository already (not made again), {different} different",
         app.as_deref().unwrap_or(""),
         deps.len()
     );
@@ -317,7 +356,7 @@ mod tests {
     #[test]
     fn names_carry_the_version_and_the_commit() {
         assert_eq!(package_name("Foo_Bar", "1.2.3", None), "sgl-crate-foo-bar-1.2.3");
-        assert_eq!(package_name("libcosmic", "1.0.0", Some("0123456789abcdef")), "sgl-crate-libcosmic-1.0.0+git0123456");
+        assert_eq!(package_name("libcosmic", "1.0.0", Some("0123456")), "sgl-crate-libcosmic-1.0.0+git0123456");
     }
 
     #[test]
@@ -360,6 +399,21 @@ mod tests {
         assert!(out.contains("rev = \"bbbbbbb\"\nreplace-with = \"sgl-git-bbbbbbb\""));
         assert!(out.contains("directory = \"/usr/share/cargo/sgl-git/aaaaaaa\""));
         assert!(out.contains("directory = \"/usr/share/cargo/sgl-git/bbbbbbb\""));
+    }
+
+    #[test]
+    fn a_variant_source_has_a_key_of_its_own() {
+        let s = Source::Git { url: "https://github.com/pop-os/cosmic-protocols".into(), commit: "c0cff4db14c37ed9".into(), id: "https://github.com/pop-os//cosmic-protocols".into() };
+        let none: Vec<(String, String)> = vec![];
+        assert_eq!(key_of(&s, &none).as_deref(), Some("c0cff4d"));
+        // the address of the repository, written another way than in the lock file
+        let by_url = vec![("https://github.com/pop-os/cosmic-protocols.git".to_string(), "comp".to_string())];
+        assert_eq!(key_of(&s, &by_url).as_deref(), Some("c0cff4d-comp"));
+        // another repository is not touched
+        let other = vec![("https://github.com/pop-os/libcosmic".to_string(), "comp".to_string())];
+        assert_eq!(key_of(&s, &other).as_deref(), Some("c0cff4d"));
+        assert_eq!(package_name("cosmic-protocols", "0.2.0", key_of(&s, &by_url).as_deref()), "sgl-crate-cosmic-protocols-0.2.0+gitc0cff4d-comp");
+        assert_eq!(key_of(&Source::Registry, &by_url), None);
     }
 
     #[test]

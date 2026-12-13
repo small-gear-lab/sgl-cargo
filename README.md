@@ -38,11 +38,18 @@ cargo build --release        # target/release/sgl-cargo
 
 ```
 sgl-cargo debs --vendor VENDOR_DIR --lock Cargo.lock --config .cargo/config.toml --out OUT [--app NAME] [--epoch SECONDS]
+                [--have FILE] [--variant-source URL=NAME]...
 ```
 
 writes `OUT/crates/*.deb` (shared; with `--app`), `OUT/apps/NAME/build-depends.txt` and `OUT/apps/NAME/cargo-config.toml`. A crate that two applications have in common is
 made once (the second time it is compared byte for byte), and a different content under the same name is reported. The time stamp of the packages is `--epoch`,
 else `SOURCE_DATE_EPOCH`, else 1700000000.
+
+- `--have FILE`: the names of the packages that the repository has already, one on each line (`reprepro list <suite> | awk '{print $2}'`). Of those no deb is made, and
+  the directory of the crate is not even read (the name comes from its `Cargo.toml`); they are in `build-depends.txt` all the same. The same name is the same crate: a version
+  of crates.io does not change, and the name of a git crate has its commit. Without it every run makes every package of the application again, which is slow for the large ones.
+- `--variant-source URL=NAME`: the crates of that git source are this application's own variant (it patches them): the packages are named `+git<commit>-<NAME>` and go
+  to `sgl-git/<commit>-<NAME>/`, so they do not meet the same crates of other applications. The lock file is the same, only the directory of the source differs.
 
 ## Not here
 
