@@ -89,13 +89,19 @@ fn lock_sources(path: &Path) -> Result<BTreeMap<(String, String), Source>> {
             Source::Registry
         } else if let Some(rest) = src.strip_prefix("git+") {
             let (url, commit) = rest.split_once('#').unwrap_or((rest, "0000000"));
-            Source::Git { url: url.split('?').next().unwrap_or(url).to_string(), commit: commit.to_string() }
+            Source::Git { url: normalize_git_url(url.split('?').next().unwrap_or(url)), commit: commit.to_string() }
         } else {
             continue;
         };
         out.insert((p.name, p.version), source);
     }
     Ok(out)
+}
+
+/// One way of writing the address of a repository: the same commit is written `…/libcosmic`, `…/libcosmic.git` and `…/libcosmic/` in the lock files of different applications.
+fn normalize_git_url(url: &str) -> String {
+    let u = url.trim_end_matches('/');
+    u.strip_suffix(".git").unwrap_or(u).trim_end_matches('/').to_string()
 }
 
 fn package_name(name: &str, version: &str, commit: Option<&str>) -> String {
@@ -126,6 +132,15 @@ fn collect(dir: &Path, prefix: &str, into: &mut BTreeMap<String, Entry>) -> Resu
     Ok(())
 }
 
+/// The `.cargo-checksum.json` of a vendored crate in one form: without the "$comment" of newer cargo, keys in order, no spaces.
+fn normalize_checksum(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut v: serde_json::Value = serde_json::from_slice(raw).context(".cargo-checksum.json is not JSON")?;
+    if let Some(o) = v.as_object_mut() {
+        o.remove("$comment");
+    }
+    Ok(serde_json::to_vec(&v)?) // serde_json keeps keys sorted (a BTreeMap) unless "preserve_order" is on
+}
+
 fn make_deb(vendor_dir: &Path, manifest: &ManifestPackage, source: &Source, epoch: u64) -> Result<(String, Vec<u8>)> {
     let (name, version) = (&manifest.name, &manifest.version);
     let (area, commit) = match source {
@@ -139,6 +154,12 @@ fn make_deb(vendor_dir: &Path, manifest: &ManifestPackage, source: &Source, epoc
     };
     let mut files = BTreeMap::new();
     collect(vendor_dir, &format!("usr/share/cargo/{area}/{dest}"), &mut files)?;
+    // `cargo vendor` of different versions writes the same checksums in different words (newer ones add a "$comment"): one form, or the same crate
+    // vendored by two applications would be two different packages
+    let sum_path = format!("usr/share/cargo/{area}/{dest}/.cargo-checksum.json");
+    if let Some(Entry::File { data, .. }) = files.get_mut(&sum_path) {
+        *data = normalize_checksum(data)?;
+    }
 
     let licence = manifest.license.clone().or(manifest.license_file.clone()).unwrap_or_else(|| "see the sources".into());
     let upstream = match source {
@@ -255,6 +276,21 @@ mod tests {
     fn names_carry_the_version_and_the_commit() {
         assert_eq!(package_name("Foo_Bar", "1.2.3", None), "sgl-crate-foo-bar-1.2.3");
         assert_eq!(package_name("libcosmic", "1.0.0", Some("0123456789abcdef")), "sgl-crate-libcosmic-1.0.0+git0123456");
+    }
+
+    #[test]
+    fn one_repository_is_written_one_way() {
+        for u in ["https://github.com/pop-os/libcosmic", "https://github.com/pop-os/libcosmic.git", "https://github.com/pop-os/libcosmic/", "https://github.com/pop-os/libcosmic.git/"] {
+            assert_eq!(normalize_git_url(u), "https://github.com/pop-os/libcosmic");
+        }
+    }
+
+    #[test]
+    fn checksum_json_has_one_form() {
+        let old = br#"{"files":{"b":"2","a":"1"},"package":"p"}"#;
+        let new = br#"{"$comment":"This file only protects against accidental modifications.","package":"p","files":{"a":"1","b":"2"}}"#;
+        assert_eq!(normalize_checksum(old).unwrap(), normalize_checksum(new).unwrap());
+        assert_eq!(normalize_checksum(old).unwrap(), br#"{"files":{"a":"1","b":"2"},"package":"p"}"#.to_vec());
     }
 
     #[test]
