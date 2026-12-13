@@ -1,0 +1,8 @@
+small-gear-lab sgl-cargo
+Copyright (c) 2026 Small Gear Lab
+Copyright (c) 2026 Marie
+
+sgl-cargo is licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
+
+It is inspired by debcargo (Debian's generator of Rust crate packages) and ubucargo (Ubuntu's helper built on its
+conventions) but contains none of their code.
